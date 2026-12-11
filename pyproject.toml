@@ -1,12 +1,63 @@
 [project]
 name = "holdsport"
-version = "0.1.0"
-description = "Small client for Holdsport (holdsport.dk): read activities, sign up and decline"
+version = "0.2.0"
+description = "Python client, CLI, and MCP server for Holdsport (holdsport.dk): teams, activities, messages, chat rooms, and RSVPs"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Bram Lyng Andersen" }]
+keywords = ["holdsport", "mcp", "model-context-protocol", "denmark", "sports"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
 requires-python = ">=3.10"
-dependencies = ["httpx>=0.27", "lxml>=5"]
+dependencies = [
+    "httpx>=0.27",
+    "lxml>=5",
+    "mcp>=2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/thrugz/holdsport"
+Repository = "https://github.com/thrugz/holdsport"
+Issues = "https://github.com/thrugz/holdsport/issues"
+
+[project.scripts]
+holdsport = "holdsport.cli:main"
+holdsport-mcp = "holdsport.cli:main_mcp"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.9",
+]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["holdsport"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
