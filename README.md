@@ -1,40 +1,160 @@
 # holdsport
 
-A small Python client for [Holdsport](https://www.holdsport.dk), the app many Danish sports clubs use for training, matches and sign-ups.
+MCP server (stdio), CLI, and Python client for [Holdsport](https://www.holdsport.dk), the platform Danish sports clubs use for training, matches, RSVPs, messages, and team chat.
 
-Holdsport has no public, documented API. This client uses what an ordinary user login can reach, so it works for any member, coach or parent who can log in to the app. Nothing here needs admin rights or an agreement with Holdsport.
+Holdsport has no public, documented API. This project uses the same two surfaces an ordinary member, coach, or parent login can reach — the mobile JSON API and the website — without admin rights or any special agreement with Holdsport.
 
-## What it can do
+## Highlights
 
-| Task | How | Route |
-|---|---|---|
-| List your teams | `teams()` | API |
-| List a team's upcoming activities, with who has and has not answered | `activities(team_id)` | API |
-| List a team's members | `members(team_id)` | API |
-| Find activities you have not answered | `unanswered(team_id, user_id)` | API |
-| Sign up ("Tilmeld") | `join(activity_id, user_id)` | API, or the website if you already answered |
-| Decline ("Afmeld") with a reason | `decline(activity_id, reason)` | website |
-| Read your current answer | `status(team_id, activity_id, user_id)` | API |
-| Read the message center (sender, date, subject, text) | `messages()` | website |
-| Read every chat room with its latest message | `chat_rooms()` | website |
+- **Teams and members by name.** Pass `"U12 Århus"`, `"aarhus"`, `"Søren"`, `"soeren"`, or a numeric ID. Matching is case-, prefix-, and Danish `æ/ø/å`-tolerant, and refuses to guess when a name is ambiguous.
+- **Local time everywhere.** Activity times are formatted in `Europe/Copenhagen` (configurable via `HOLDSPORT_TZ`).
+- **Compact, LLM-friendly answers.** Summarises attendance counts and your own RSVP instead of dumping raw roster payloads, with `format: "json"` when you want structured data.
+- **Safer by default.** Runs over stdio only; write tools (`holdsport_join`, `holdsport_decline`) are disabled unless explicitly enabled via `HOLDSPORT_ENABLE_WRITE`, annotated as destructive, check current status first, and verify the saved state afterwards.
+- **Self-healing web session.** Retries transient read errors (never writes) and automatically re-authenticates if the website session expires during a long-running MCP session.
+- **Read-only message inspection.** Reading the message center and chat rooms never marks anything as read.
 
 ## Install
+
+Requires Python 3.10 or newer.
+
+With [uv](https://docs.astral.sh/uv/) (recommended — no manual install needed):
+
+```sh
+uvx --from git+https://github.com/thrugz/holdsport.git holdsport-mcp
+```
+
+Or install into a virtual environment with `pip` / `uv`:
 
 ```sh
 pip install git+https://github.com/thrugz/holdsport.git
 ```
 
-Python 3.10 or newer. The only dependency is `httpx`.
+For local development:
 
-## Use
+```sh
+git clone https://github.com/thrugz/holdsport.git
+cd holdsport
+uv sync --dev
+uv run pytest
+```
+
+## Verify your account first
+
+Set your Holdsport login in environment variables (never hardcode credentials) and run the read-only health check:
+
+```sh
+export HOLDSPORT_USER="you@example.dk"
+export HOLDSPORT_PASSWORD="your-password"
+
+holdsport status
+holdsport doctor
+```
+
+`holdsport doctor` tests both the JSON API (`/teams`, `/activities`, `/members`) and the website (`/message_center`, `/chat`) without modifying anything.
+
+## Register the MCP server
+
+### Claude Code
+
+Read-only (default):
+
+```sh
+claude mcp add holdsport \
+  -e HOLDSPORT_USER="you@example.dk" \
+  -e HOLDSPORT_PASSWORD="your-password" \
+  -- uvx --from git+https://github.com/thrugz/holdsport.git holdsport-mcp
+```
+
+With write tools enabled (`HOLDSPORT_ENABLE_WRITE=1`, or a comma-separated subset like `holdsport_join`):
+
+```sh
+claude mcp add holdsport \
+  -e HOLDSPORT_USER="you@example.dk" \
+  -e HOLDSPORT_PASSWORD="your-password" \
+  -e HOLDSPORT_ENABLE_WRITE=1 \
+  -- uvx --from git+https://github.com/thrugz/holdsport.git holdsport-mcp
+```
+
+### Claude Desktop / generic stdio MCP clients
+
+Add to `claude_desktop_config.json` (or your client's MCP config):
+
+```json
+{
+  "mcpServers": {
+    "holdsport": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/thrugz/holdsport.git", "holdsport-mcp"],
+      "env": {
+        "HOLDSPORT_USER": "you@example.dk",
+        "HOLDSPORT_PASSWORD": "your-password"
+      }
+    }
+  }
+}
+```
+
+If you installed `holdsport` into a local environment, set `"command"` to the full path of `holdsport-mcp` (and omit `"args"`).
+
+## MCP tools
+
+| Tool | What it does | Surface |
+|---|---|---|
+| `holdsport_status` | Check connectivity, show teams, timezone, and enabled write tools | API |
+| `holdsport_overview` | Compact digest across all teams (or one): upcoming activities, unanswered invitations, unread messages and chat rooms | API + web |
+| `holdsport_teams` | List your teams (`id`, `name`, `role`) | API |
+| `holdsport_activities` | List upcoming activities for a team, with `days`, `event_type`, `query`, `only_unanswered`, and `limit` filters | API |
+| `holdsport_activity` | Full details for one activity, including who is attending, declined (with reasons), and unanswered | API |
+| `holdsport_members` | List or search members of a team | API |
+| `holdsport_messages` | Read the message center (`sender`, `when`, `subject`, `text`, `unread`); marks nothing read | Web |
+| `holdsport_chat_rooms` | List chat rooms with each room's latest message and unread flag | Web |
+| `holdsport_join` | Sign up ("Tilmeld") for an activity; no-op if already signed up, verifies status afterwards *(write)* | API / web |
+| `holdsport_decline` | Decline ("Afmeld") with a required reason; always acts as the logged-in account and verifies afterwards *(write)* | Web |
+
+**MCP prompt:** `weekly_checkup` — reviews upcoming activities, unanswered invitations, and unread messages, and asks how you want to respond before making any changes.
+
+**Write gating:** `holdsport_join` and `holdsport_decline` are not registered unless `HOLDSPORT_ENABLE_WRITE` is set:
+- `HOLDSPORT_ENABLE_WRITE=1` (or `true` / `all`) registers both write tools.
+- `HOLDSPORT_ENABLE_WRITE=holdsport_join` registers only the named tool(s).
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `HOLDSPORT_USER` | *(required)* | Holdsport username or email (`HOLDSPORT_USERNAME` is also accepted) |
+| `HOLDSPORT_PASSWORD` | *(required)* | Holdsport password |
+| `HOLDSPORT_TEAM` | *(auto if 1 team)* | Default team name or numeric ID when omitted |
+| `HOLDSPORT_USER_ID` | *(auto-matched)* | Default Holdsport numeric user ID for personal RSVP status and `join` |
+| `HOLDSPORT_MEMBER` | *(auto-matched)* | Default member name when `HOLDSPORT_USER_ID` is unset |
+| `HOLDSPORT_ENABLE_WRITE` | off | `1` enables all write tools; comma-separated names enable a subset |
+| `HOLDSPORT_TZ` | `Europe/Copenhagen` | IANA timezone for displayed activity dates and times |
+| `HOLDSPORT_TIMEOUT` | `20` | HTTP request timeout in seconds |
+| `HOLDSPORT_DEBUG` | off | Set `1` to log HTTP diagnostics to `stderr` (credentials are never logged) |
+
+See [`.env.example`](.env.example) for a template.
+
+## CLI
+
+```sh
+holdsport status
+holdsport doctor
+holdsport teams
+holdsport activities --days 14 --unanswered
+holdsport messages --unread
+holdsport chat --unread
+holdsport mcp
+```
+
+## Python library
+
+The underlying Python client can also be used directly:
 
 ```python
-import os
 from holdsport import Holdsport
 
-with Holdsport(os.environ["HOLDSPORT_USER"], os.environ["HOLDSPORT_PASSWORD"]) as hs:
-    team = hs.teams()[0]
-    me = next(m for m in hs.members(team["id"]) if m["firstname"] == "Ori")
+with Holdsport.from_env() as hs:
+    team = hs.find_team("U12")
+    me = hs.resolve_user(team["id"])
 
     for activity in hs.unanswered(team["id"], me["id"]):
         print(activity["starttime"], activity["name"], activity["place"])
@@ -44,41 +164,33 @@ with Holdsport(os.environ["HOLDSPORT_USER"], os.environ["HOLDSPORT_PASSWORD"]) a
             hs.decline(activity["id"], "Arbejde")
 ```
 
-Keep the login in environment variables or a secret store, never in code.
+All calls raise `HoldsportError` (or its subclasses `HoldsportAuthError` and `HoldsportNotFoundError`) on unexpected responses, so upstream changes fail loudly instead of silently.
 
-## How Holdsport works, as far as we found
+## How Holdsport works
 
-Holdsport has two surfaces, and neither does everything.
+Holdsport exposes two undocumented surfaces and neither covers everything:
 
-**The JSON API** at `https://api.holdsport.dk/v1` uses HTTP Basic with your normal login. It is what the mobile app uses.
+- **JSON API (`https://api.holdsport.dk/v1`)** with HTTP Basic auth: teams, upcoming activities, members, and recording a *first* sign-up. Later changes via the API return `201` without saving, and there is no API route for declining with a reason or reading messages/chat.
+- **Website (`https://www.holdsport.dk`)** with a Rails/Phoenix session login (sending both the form's `_csrf_token` and the page meta `csrf-token` as `authenticity_token`): changing an existing answer back to attending, declining with a reason, reading the message center, and listing chat rooms.
 
-- `GET /teams`, `GET /teams/{id}/activities` and `GET /teams/{id}/members` work.
-- `POST /activities/{id}/activities_users` with `{"activities_user": {"user_id": …, "picked": 1, "joined_status": 1}}` signs you up. `joined_status` 1 means signed up and 2 means declined.
-- The API only records your **first** answer. Later changes still return `201`, but nothing changes, so a client has to check the result.
-- An extra field in that body returns `500`.
-- There is no API route for declining with a reason, for changing an answer, or for creating activities.
+Messages and chat are web-only. Reading the server-rendered `/message_center` and `/chat` pages marks nothing read; a chat room's full message history arrives over a Phoenix LiveView socket, so `chat_rooms()` returns each room's latest message only, with dates formatted as the site displays them (e.g. `"3. nov"`).
 
-**The website** at `https://www.holdsport.dk` takes a session login (`POST /sessions` with both tokens from the front page: the form's `_csrf_token` and the page's `csrf-token` meta as `authenticity_token`; without the second the password is accepted but no session is kept).
-
-- To decline, post `unattend_reason` to `/activities/{id}/unattends`. Holdsport requires a reason. The site suggests Syg, Skadet, Ferie, Skole, Arbejde, Sport and Andet, but free text works too.
-- To change an answer back to signed up, post `activities_user[joined_status]=1` to `/activities/{id}/activities_users/{answer_id}` with `_method=put`. This can answer with HTTP `500` even though it saved the change, so the client reads the page back instead of trusting the status code.
-- Ask for `text/html`. With a generic `Accept` header, an activity page comes back as an iCalendar file.
-
-Both surfaces are undocumented and can change without notice. Every call raises `HoldsportError` when something does not look as expected, so you notice a change instead of failing silently.
+See [docs/DESIGN.md](docs/DESIGN.md) for endpoint details, quirks, and architectural notes.
 
 ## Calendar
 
-If you only need to read the calendar, Holdsport also offers a personal ICS subscription link in the app. That link contains a personal token, so treat it like a password.
+If you only need read-only calendar sync, Holdsport also provides a personal ICS subscription URL in the app. That URL contains a personal token, so treat it like a password.
 
 ## Good manners
 
-This uses your own account to do what you could do by hand in the app. Keep the volume at what a person would do, and do not use it to collect other members' data. Holdsport's user terms allow use of the service through the website and the app; they do not mention automated access either way.
+This uses your own account to do what you could do by hand in the app. Keep request volume at human levels, do not scrape other members' personal data, and never run unattended polling loops. Holdsport's user terms do not mention automated access either way.
+
+Not affiliated with Holdsport ApS.
 
 ## Status
 
-Tested on 2 November 2026 against a test team: listing, signing up, declining with a reason, and switching back and forth.
-
-Not affiliated with Holdsport ApS.
+- **Live-verified against Holdsport** (November 2026): teams, activities, members, signing up, declining with a reason, switching answers back and forth, dual-CSRF website login, message center, and chat room list.
+- **Verified by unit tests** (`uv run pytest`): API client, retries, Danish `æ/ø/å` lookup and ambiguity handling, web login & session-expiry recovery, join/decline forms and read-back verification, timezone formatting, MCP write gating, tool annotations, CLI commands, and stdio JSON-RPC handshake.
 
 ## About
 
@@ -86,6 +198,4 @@ Made by [Skarnlabs](https://skarnlabs.dk) in Denmark, shared for the Danish comm
 
 ## License
 
-MIT
-
-Messages are web-only: the API has no messages or chat endpoint (checked 2 Nov 2026). The message center and the chat room list are server-rendered, and reading them marks nothing read. A room's full history arrives over the page's Phoenix LiveView socket, so `chat_rooms()` gives each room's latest message only. Dates are given as the site shows them ("3. nov").
+MIT — see [LICENSE](LICENSE).
