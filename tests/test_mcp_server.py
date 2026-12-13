@@ -31,8 +31,9 @@ CHAT_HTML = """<html><body><a href="/sign_out">Log ud</a>
 class FakeBackend:
     """In-memory mock Holdsport API + website backend for MCP tool testing."""
 
-    def __init__(self, *, fail_web: bool = False) -> None:
+    def __init__(self, *, fail_web: bool = False, join_post_status: str | None = "Tilmeldt") -> None:
         self.fail_web = fail_web
+        self.join_post_status = join_post_status
         self.join_calls: list[tuple[int, int]] = []
         self.decline_calls: list[tuple[int, str]] = []
         self.teams = [{"id": 10, "name": "U12 Drenge", "role": "Spiller"}]
@@ -79,6 +80,8 @@ class FakeBackend:
         )
 
     def _api(self, req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/user":
+            return httpx.Response(200, json=self.members[0])
         if req.url.path == "/v1/teams":
             return httpx.Response(200, json=self.teams)
         if req.url.path == "/v1/teams/10/members":
@@ -90,13 +93,20 @@ class FakeBackend:
             body = json.loads(req.content.decode())["activities_user"]
             uid = int(body["user_id"])
             self.join_calls.append((act_id, uid))
-            for act in self.activities:
-                if act["id"] == act_id:
-                    act["no_rsvp"] = [u for u in act["no_rsvp"] if u.get("id") != uid]
-                    act["activities_users"] = [u for u in act["activities_users"] if u.get("user_id") != uid]
-                    act["activities_users"].append(
-                        {"user_id": uid, "name": "Mikkel Sørensen", "status": "Tilmeldt", "status_code": JOINED}
-                    )
+            if self.join_post_status is not None:
+                status_code = JOINED if self.join_post_status == "Tilmeldt" else DECLINED
+                for act in self.activities:
+                    if act["id"] == act_id:
+                        act["no_rsvp"] = [u for u in act["no_rsvp"] if u.get("id") != uid]
+                        act["activities_users"] = [u for u in act["activities_users"] if u.get("user_id") != uid]
+                        act["activities_users"].append(
+                            {
+                                "user_id": uid,
+                                "name": "Mikkel Sørensen",
+                                "status": self.join_post_status,
+                                "status_code": status_code,
+                            }
+                        )
             self.web_state[act_id] = "attending"
             return httpx.Response(201, json={"status_code": JOINED})
         return httpx.Response(404)
@@ -299,6 +309,93 @@ async def test_multi_team_requires_team_and_missing_activity_errors() -> None:
 
     with pytest.raises(ToolError, match="not found"):
         await server.call_tool("holdsport_activity", {"activity_id": 9999, "team": "U12"})
+
+
+@pytest.mark.parametrize("bad_timeout", ["0", "-5", "nan", "inf", "-inf", "abc"])
+def test_server_config_validates_timeout(monkeypatch: pytest.MonkeyPatch, bad_timeout: str) -> None:
+    monkeypatch.delenv("HOLDSPORT_USER_ID", raising=False)
+    monkeypatch.setenv("HOLDSPORT_TIMEOUT", bad_timeout)
+    with pytest.raises(ValueError, match="HOLDSPORT_TIMEOUT"):
+        ServerConfig.from_env()
+
+
+def test_server_config_accepts_valid_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HOLDSPORT_USER_ID", raising=False)
+    monkeypatch.setenv("HOLDSPORT_TIMEOUT", "12.5")
+    assert ServerConfig.from_env().timeout == 12.5
+
+
+async def test_loose_danish_search_across_mcp_tools() -> None:
+    backend = FakeBackend()
+    server = create_server(ServerConfig(), client_factory=backend.make_client)
+
+    members_out = _extract_text(await server.call_tool("holdsport_members", {"query": "soren"}))
+    assert "Mikkel Sørensen (id=42)" in members_out
+    assert "Træner Larsen" not in members_out
+
+    msgs_out = _extract_text(await server.call_tool("holdsport_messages", {"query": "traner"}))
+    assert "Juleafslutning" in msgs_out
+
+    chat_out = _extract_text(await server.call_tool("holdsport_chat_rooms", {"query": "foraldre"}))
+    assert "U12 Forældre" in chat_out
+
+    acts_out = _extract_text(await server.call_tool("holdsport_activities", {"query": "osterbro"}))
+    assert "Kamp mod Østerbro" in acts_out
+    assert "Træning" not in acts_out
+
+
+@pytest.mark.parametrize("post_status", [None, "Afmeldt"])
+async def test_holdsport_join_raises_when_status_not_tilmeldt(post_status: str | None) -> None:
+    backend = FakeBackend(join_post_status=post_status)
+    server = create_server(
+        ServerConfig(enabled_writes=frozenset({"holdsport_join"})),
+        client_factory=backend.make_client,
+    )
+
+    with pytest.raises(ToolError, match="could not be verified"):
+        await server.call_tool("holdsport_join", {"activity_id": 101})
+    assert backend.join_calls == [(101, 42)]
+
+
+async def test_holdsport_decline_guards_and_noop() -> None:
+    backend = FakeBackend()
+    server = create_server(
+        ServerConfig(enabled_writes=frozenset({"holdsport_decline"})),
+        client_factory=backend.make_client,
+    )
+
+    # Explicit unknown team must fail clearly rather than silently declining.
+    with pytest.raises(ToolError, match="No team matching"):
+        await server.call_tool("holdsport_decline", {"activity_id": 100, "reason": "Syg", "team": "NoSuchTeam"})
+    assert backend.decline_calls == []
+
+    # Specifying a different user must fail cleanly (website only declines the logged-in user).
+    with pytest.raises(ToolError, match="logged-in account"):
+        await server.call_tool("holdsport_decline", {"activity_id": 100, "reason": "Syg", "user": "Træner Larsen"})
+    assert backend.decline_calls == []
+
+    # Specifying a different user on an activity outside the upcoming list must also fail.
+    with pytest.raises(ToolError, match="logged-in account"):
+        await server.call_tool("holdsport_decline", {"activity_id": 999, "reason": "Syg", "user": "43"})
+    assert backend.decline_calls == []
+
+    # Explicit valid team + activity outside upcoming window still works for the logged-in user.
+    out_outside = _extract_text(
+        await server.call_tool("holdsport_decline", {"activity_id": 999, "reason": "Ferie", "team": "U12"})
+    )
+    assert "Declined activity [999]" in out_outside
+    assert backend.decline_calls == [(999, "Ferie")]
+
+    # Declining activity 100 as the logged-in user succeeds, and a second call is a no-op.
+    first_dec = _extract_text(
+        await server.call_tool("holdsport_decline", {"activity_id": 100, "reason": "Syg", "user": "Mikkel"})
+    )
+    assert "Declined Træning [100]" in first_dec
+    assert backend.decline_calls == [(999, "Ferie"), (100, "Syg")]
+
+    noop_dec = _extract_text(await server.call_tool("holdsport_decline", {"activity_id": 100, "reason": "Syg"}))
+    assert "Already declined (no change sent)" in noop_dec
+    assert backend.decline_calls == [(999, "Ferie"), (100, "Syg")]
 
 
 @pytest.mark.parametrize(

@@ -13,6 +13,7 @@ from holdsport.formatting import (
     format_timespan,
     get_timezone,
     parse_timestamp,
+    user_answer_for_activity,
 )
 
 CPH = ZoneInfo("Europe/Copenhagen")
@@ -21,6 +22,8 @@ CPH = ZoneInfo("Europe/Copenhagen")
 def test_timezone_and_timestamp_formatting() -> None:
     assert get_timezone("Europe/Copenhagen").key == "Europe/Copenhagen"
     assert get_timezone("Not/A_Real_Zone").key == "Europe/Copenhagen"
+    assert get_timezone("").key == "Europe/Copenhagen"
+    assert get_timezone("../etc/passwd").key == "Europe/Copenhagen"
 
     # Winter (CET = UTC+1)
     assert format_timespan("2026-12-14T17:00:00Z", "2026-12-14T18:30:00Z", CPH) == "Mon 2026-12-14 18:00–19:30"
@@ -34,6 +37,35 @@ def test_timezone_and_timestamp_formatting() -> None:
     # Fallback when timestamp cannot be parsed
     assert format_timespan("TBD", None, CPH) == "TBD"
     assert parse_timestamp("2026-12-14 18:00", CPH).tzinfo == CPH
+
+
+def test_user_answer_avoids_join_row_id_collision() -> None:
+    # Join-table row id=42 belongs to user_id=99; user 42 is actually in no_rsvp.
+    act = {
+        "activities_users": [
+            {"id": 42, "user_id": 99, "status": "Afmeldt", "status_code": 2},
+        ],
+        "no_rsvp": [{"id": 42, "name": "Mikkel"}],
+    }
+    assert user_answer_for_activity(act, 42) == "Unanswered"
+    assert user_answer_for_activity(act, 99) == "Afmeldt"
+
+    # When user 42 has their own row after a colliding row id, user_id still wins.
+    act_both = {
+        "activities_users": [
+            {"id": 42, "user_id": 99, "status": "Afmeldt", "status_code": 2},
+            {"id": 100, "user_id": 42, "status": "Tilmeldt", "status_code": 1},
+        ],
+        "no_rsvp": [],
+    }
+    assert user_answer_for_activity(act_both, 42) == "Tilmeldt"
+
+    # Fallback to id only when user_id is None.
+    act_legacy = {
+        "activities_users": [{"id": 42, "status": "Tilmeldt", "status_code": 1}],
+        "no_rsvp": [],
+    }
+    assert user_answer_for_activity(act_legacy, 42) == "Tilmeldt"
 
 
 def test_filter_activities() -> None:
@@ -53,7 +85,7 @@ def test_filter_activities() -> None:
             "name": "Kamp mod Århus",
             "event_type": "Kamp",
             "starttime": "2026-12-18T10:00:00Z",
-            "place": "Stadion",
+            "place": "Østerbro Stadion",
             "activities_users": [],
             "no_rsvp": [{"id": 7, "name": "Mikkel"}],
         },
@@ -70,7 +102,11 @@ def test_filter_activities() -> None:
 
     assert [a["id"] for a in filter_activities(acts, tz=CPH, days=10, now=now)] == [1, 2]
     assert [a["id"] for a in filter_activities(acts, tz=CPH, event_type="traening", now=now)] == [1]
+    assert [a["id"] for a in filter_activities(acts, tz=CPH, event_type="traning", now=now)] == [1]
+    assert [a["id"] for a in filter_activities(acts, tz=CPH, event_type="stavne", now=now)] == [3]
     assert [a["id"] for a in filter_activities(acts, tz=CPH, query="aarhus", now=now)] == [2]
+    assert [a["id"] for a in filter_activities(acts, tz=CPH, query="arhus", now=now)] == [2]
+    assert [a["id"] for a in filter_activities(acts, tz=CPH, query="osterbro", now=now)] == [2]
     assert [a["id"] for a in filter_activities(acts, tz=CPH, only_unanswered=True, user_id=7, now=now)] == [2, 3]
 
 
@@ -81,6 +117,8 @@ def test_formatters_and_truncation() -> None:
         "event_type": "Kamp",
         "starttime": "2026-12-14T17:00:00Z",
         "endtime": "2026-12-14T18:30:00Z",
+        "pickup_place": "Klubhuset",
+        "pickup_time": "2026-12-14T16:30:00Z",
         "place": "Bane 3",
         "comment": "Mød op 30 min før",
         "activities_users": [
@@ -97,9 +135,20 @@ def test_formatters_and_truncation() -> None:
     assert "1 more activity(ies) omitted" in list_text
 
     detail = format_activity_detail(act, team_name="U12", team_id=5, tz=CPH, user_id=1)
+    assert "Meeting point: Klubhuset" in detail
+    assert "Meeting time: Mon 2026-12-14 17:30" in detail
     assert "Attending (1): Mikkel" in detail
     assert "Declined (1): Kasper (Syg)" in detail
     assert "Unanswered (1): Sofie" in detail
+
+    plain_pickup = format_activity_detail(
+        {**act, "pickup_time": "17:30"},
+        team_name="U12",
+        team_id=5,
+        tz=CPH,
+        user_id=1,
+    )
+    assert "Meeting time: 17:30" in plain_pickup
 
     msg_text = format_messages(
         [{"sender": "A", "when": "3. nov", "subject": "Hi", "text": "Body", "unread": True}] * 3,

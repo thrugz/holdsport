@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .client import DECLINED, JOINED, member_name, normalize_text
+from .client import DECLINED, JOINED, member_name, text_matches
 
 DEFAULT_TZ = "Europe/Copenhagen"
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -14,7 +14,7 @@ def get_timezone(tz_name: str = DEFAULT_TZ) -> ZoneInfo:
     """Resolve an IANA timezone name, falling back to Europe/Copenhagen if invalid."""
     try:
         return ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo(DEFAULT_TZ)
 
 
@@ -82,12 +82,19 @@ def activity_counts(activity: dict[str, Any]) -> dict[str, int]:
     return {"attending": attending, "declined": declined, "other": other, "unanswered": unanswered}
 
 
+def _entry_matches_user(entry: dict[str, Any], user_id: int) -> bool:
+    entry_uid = entry.get("user_id")
+    if entry_uid is not None:
+        return entry_uid == user_id
+    return entry.get("id") == user_id
+
+
 def user_answer_for_activity(activity: dict[str, Any], user_id: int | None) -> str | None:
     """Return the user's status label on an activity ('Tilmeldt', 'Afmeldt', 'Unanswered', or None)."""
     if user_id is None:
         return None
     for u in activity.get("activities_users", []):
-        if u.get("user_id") == user_id or u.get("id") == user_id:
+        if _entry_matches_user(u, user_id):
             status = str(u.get("status") or "").strip()
             if status:
                 return status
@@ -97,7 +104,7 @@ def user_answer_for_activity(activity: dict[str, Any], user_id: int | None) -> s
                 return "Afmeldt"
             return "Answered"
     for u in activity.get("no_rsvp", []):
-        if u.get("id") == user_id or u.get("user_id") == user_id:
+        if _entry_matches_user(u, user_id):
             return "Unanswered"
     return None
 
@@ -116,8 +123,8 @@ def filter_activities(
     """Filter an activity list client-side by date window, event type, text query, or unanswered state."""
     current = now.astimezone(tz) if now else datetime.now(tz)
     cutoff = current + timedelta(days=days) if days is not None else None
-    type_q = normalize_text(event_type) if event_type and event_type.strip() else None
-    text_q = normalize_text(query) if query and query.strip() else None
+    type_q = event_type.strip() if event_type and event_type.strip() else None
+    text_q = query.strip() if query and query.strip() else None
 
     result: list[dict[str, Any]] = []
     for act in activities:
@@ -125,18 +132,16 @@ def filter_activities(
             start = parse_timestamp(act.get("starttime"), tz)
             if start is not None and start > cutoff:
                 continue
-        if type_q:
-            act_type = normalize_text(str(act.get("event_type") or ""))
-            if type_q not in act_type:
-                continue
+        if type_q and not text_matches(type_q, str(act.get("event_type") or "")):
+            continue
         if text_q:
             haystack = " ".join(str(act.get(k) or "") for k in ("name", "place", "comment", "event_type"))
-            if text_q not in normalize_text(haystack):
+            if not text_matches(text_q, haystack):
                 continue
         if only_unanswered:
             if user_id is None:
                 continue
-            if not any(u.get("id") == user_id or u.get("user_id") == user_id for u in act.get("no_rsvp", [])):
+            if not any(_entry_matches_user(u, user_id) for u in act.get("no_rsvp", [])):
                 continue
         result.append(act)
     return result
@@ -252,7 +257,7 @@ def format_activity_detail(
     if activity.get("pickup_place"):
         lines.append(f"Meeting point: {activity['pickup_place']}")
     if activity.get("pickup_time"):
-        lines.append(f"Meeting time: {activity['pickup_time']}")
+        lines.append(f"Meeting time: {format_timespan(activity['pickup_time'], None, tz)}")
     my_status = user_answer_for_activity(activity, user_id)
     if my_status:
         lines.append(f"Your status: {my_status}")

@@ -92,6 +92,12 @@ def test_init_validation() -> None:
         Holdsport("user", "")
     with pytest.raises(ValueError, match="timeout"):
         Holdsport("user", "pw", timeout=0)
+    with pytest.raises(ValueError, match="timeout"):
+        Holdsport("user", "pw", timeout=-5)
+    with pytest.raises(ValueError, match="timeout"):
+        Holdsport("user", "pw", timeout=float("nan"))
+    with pytest.raises(ValueError, match="timeout"):
+        Holdsport("user", "pw", timeout=float("inf"))
     with pytest.raises(ValueError, match="max_retries"):
         Holdsport("user", "pw", max_retries=-1)
 
@@ -256,7 +262,9 @@ def test_join_falls_back_to_website_even_on_http_500() -> None:
     state = {"attending": False}
     posted_forms: list[dict[str, list[str]]] = []
 
-    def api(_req: httpx.Request) -> httpx.Response:
+    def api(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v1/user":
+            return httpx.Response(200, json={"id": 42, "email": "soren@example.dk"})
         # API returns 201 but keeps DECLINED because user already answered before.
         return httpx.Response(201, json={"status_code": DECLINED})
 
@@ -294,6 +302,81 @@ def test_join_falls_back_to_website_even_on_http_500() -> None:
     assert posted_forms[0]["activities_user[joined_status]"] == ["1"]
 
 
+def test_join_refuses_website_fallback_for_different_user() -> None:
+    web_calls: list[str] = []
+
+    def api(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v1/user":
+            return httpx.Response(200, json={"id": 42, "email": "soren@example.dk"})
+        if req.method == "POST":
+            return httpx.Response(201, json={"status_code": DECLINED})
+        return httpx.Response(404)
+
+    def web(req: httpx.Request) -> httpx.Response:
+        web_calls.append(f"{req.method} {req.url.path}")
+        return httpx.Response(200, text=LOGGED_IN_HOME)
+
+    with _make_client(api, web) as hs, pytest.raises(HoldsportError, match="logged-in account"):
+        hs.join(55, 99)
+
+    assert web_calls == []
+
+
+def test_join_refuses_website_fallback_when_authenticated_user_unknown() -> None:
+    web_calls: list[str] = []
+
+    def api(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            return httpx.Response(201, json={"status_code": DECLINED})
+        return httpx.Response(404)
+
+    def web(req: httpx.Request) -> httpx.Response:
+        web_calls.append(f"{req.method} {req.url.path}")
+        return httpx.Response(200, text=LOGGED_IN_HOME)
+
+    with _make_client(api, web) as hs, pytest.raises(HoldsportError, match="could not verify"):
+        hs.join(55, 42)
+
+    assert web_calls == []
+
+
+def test_join_answer_form_falls_back_to_meta_csrf_token() -> None:
+    state = {"attending": False}
+    posted_forms: list[dict[str, list[str]]] = []
+
+    def api(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v1/user":
+            return httpx.Response(200, json={"id": 42, "email": "soren@example.dk"})
+        return httpx.Response(201, json={"status_code": DECLINED})
+
+    def web(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/" and req.method == "GET":
+            return httpx.Response(200, text=FRONT_PAGE_HTML)
+        if req.url.path == "/sessions" and req.method == "POST":
+            return httpx.Response(200, text=LOGGED_IN_HOME)
+        if req.url.path == "/activities/55" and req.method == "GET":
+            choice = (
+                "<div class='attending choice'></div>"
+                if state["attending"]
+                else "<div class='not_attending choice'></div>"
+            )
+            html = f"""<html><head><meta name="csrf-token" content="meta-join-tok"></head>
+            <body><a href="/sign_out">Log ud</a>{choice}
+            <form action="/activities/55/activities_users/777" method="post"></form></body></html>"""
+            return httpx.Response(200, text=html)
+        if req.url.path == "/activities/55/activities_users/777" and req.method == "POST":
+            posted_forms.append(parse_qs(req.content.decode()))
+            state["attending"] = True
+            return httpx.Response(200, text="ok")
+        return httpx.Response(404)
+
+    with _make_client(api, web) as hs:
+        hs.join(55, 42)
+
+    assert len(posted_forms) == 1
+    assert posted_forms[0]["authenticity_token"] == ["meta-join-tok"]
+
+
 def test_decline_validates_reason_and_verifies_state() -> None:
     state = {"declined": False}
     posted: dict[str, Any] = {}
@@ -329,6 +412,59 @@ def test_decline_validates_reason_and_verifies_state() -> None:
     assert posted["form"]["unattend_reason"] == ["Arbejde"]
     assert posted["form"]["authenticity_token"] == ["meta-88"]
     assert posted["csrf_header"] == "meta-88"
+
+
+@pytest.mark.parametrize(
+    ("include_unattends_form", "expected_token"),
+    [
+        (True, "unattend-form-tok"),
+        (False, "meta-88-tok"),
+    ],
+)
+def test_decline_scopes_csrf_token_to_unattends_form(include_unattends_form: bool, expected_token: str) -> None:
+    state = {"declined": False}
+    posted: dict[str, Any] = {}
+
+    def api(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[])
+
+    def web(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/" and req.method == "GET":
+            return httpx.Response(200, text=FRONT_PAGE_HTML)
+        if req.url.path == "/sessions" and req.method == "POST":
+            return httpx.Response(200, text=LOGGED_IN_HOME)
+        if req.url.path == "/activities/88" and req.method == "GET":
+            choice = (
+                '<div class="not_attending choice"></div>'
+                if state["declined"]
+                else '<div class="attending choice"></div>'
+            )
+            unattend_form = (
+                '<form action="/activities/88/unattends" method="post">'
+                '<input type="hidden" name="authenticity_token" value="unattend-form-tok">'
+                "</form>"
+                if include_unattends_form
+                else ""
+            )
+            html = (
+                '<html><head><meta name="csrf-token" content="meta-88-tok"></head><body>'
+                '<a href="/sign_out">Log ud</a>'
+                '<form action="/other_action"><input name="authenticity_token" value="wrong-other-tok"></form>'
+                f"{unattend_form}{choice}</body></html>"
+            )
+            return httpx.Response(200, text=html)
+        if req.url.path == "/activities/88/unattends" and req.method == "POST":
+            posted["form"] = parse_qs(req.content.decode())
+            posted["csrf_header"] = req.headers.get("X-CSRF-Token")
+            state["declined"] = True
+            return httpx.Response(200, text="ok")
+        return httpx.Response(404)
+
+    with _make_client(api, web) as hs:
+        hs.decline(88, "Syg")
+
+    assert posted["form"]["authenticity_token"] == [expected_token]
+    assert posted["csrf_header"] == expected_token
 
 
 def test_messages_chat_rooms_and_web_session_expiry_recovery() -> None:

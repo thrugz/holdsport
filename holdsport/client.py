@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import re
 import time
@@ -55,8 +56,8 @@ class Holdsport:
             raise ValueError("Holdsport username must not be empty")
         if not password:
             raise ValueError("Holdsport password must not be empty")
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive finite number")
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
 
@@ -73,6 +74,7 @@ class Holdsport:
             transport=api_transport,
         )
         self._web: httpx.Client | None = None
+        self._me: dict[str, Any] | None = None
 
     @classmethod
     def from_env(cls, *, timeout: float | None = None) -> Holdsport:
@@ -161,6 +163,83 @@ class Holdsport:
                 delay = min(max(float(retry_after), 0.0), 10.0)
         if delay > 0:
             time.sleep(delay)
+
+    def me(self) -> dict[str, Any]:
+        """The authenticated user's profile (GET /user)."""
+        if self._me is not None:
+            return self._me
+        data = self._get("/user")
+        if not isinstance(data, dict):
+            raise HoldsportError("GET /user: expected a JSON object")
+        self._me = data
+        return data
+
+    def _authenticated_user_id(self, *, team_id: int | None = None) -> int | None:
+        """Return the authenticated account's numeric user ID via `me()`, falling back to login-matched team members."""
+        try:
+            me = self.me()
+        except HoldsportNotFoundError:
+            me = None
+        if isinstance(me, dict):
+            uid = _parse_int(me.get("id"))
+            if uid is not None:
+                return uid
+
+        login = self._auth[0].strip().casefold()
+        team_ids: list[int] = []
+        if team_id is not None:
+            team_ids = [team_id]
+        else:
+            try:
+                team_ids = [tid for t in self.teams() if (tid := _parse_int(t.get("id"))) is not None]
+            except HoldsportError:
+                return None
+
+        for tid in team_ids:
+            try:
+                members = self.members(tid)
+            except HoldsportError:
+                continue
+            for field in ("email", "username"):
+                exact = [m for m in members if str(m.get(field) or "").strip().casefold() == login]
+                if len(exact) == 1:
+                    uid = _parse_int(exact[0].get("id"))
+                    if uid is not None:
+                        return uid
+        return None
+
+    def _matches_authenticated_user(self, query: str, auth_uid: int) -> bool:
+        """Return True if `query` (numeric ID, email, username, or name) refers to the authenticated user."""
+        numeric = _parse_int(query)
+        if numeric is not None:
+            return numeric == auth_uid
+        if query.strip().casefold() == self._auth[0].strip().casefold():
+            return True
+        profiles: list[dict[str, Any]] = []
+        if isinstance(self._me, dict):
+            profiles.append(self._me)
+        else:
+            with contextlib.suppress(HoldsportNotFoundError):
+                profiles.append(self.me())
+        if not profiles:
+            with contextlib.suppress(HoldsportError):
+                for t in self.teams():
+                    tid = _parse_int(t.get("id"))
+                    if tid is None:
+                        continue
+                    for m in self.members(tid):
+                        if _parse_int(m.get("id")) == auth_uid:
+                            profiles.append(m)
+                            break
+                    if profiles:
+                        break
+        if not profiles:
+            return False
+        try:
+            matched = _match_member(profiles, query, team_id=0)
+            return _parse_int(matched.get("id")) == auth_uid
+        except HoldsportError:
+            return False
 
     def teams(self) -> list[dict[str, Any]]:
         """Teams the user belongs to: id, name, role."""
@@ -258,7 +337,9 @@ class Holdsport:
         """Sign up for an activity ("Tilmeld").
 
         The API sets a first answer. Once a user has answered, the API still returns 201 but
-        ignores the change, so in that case the website's own form is used instead.
+        ignores the change, so in that case the website's own form is used instead (only when
+        `user_id` matches the authenticated account, since the website always mutates the
+        logged-in account).
         """
         r = self._request_with_retry(
             self._api,
@@ -279,6 +360,18 @@ class Holdsport:
             body = {}
         if isinstance(body, dict) and body.get("status_code") == JOINED:
             return
+
+        auth_user_id = self._authenticated_user_id()
+        if auth_user_id is None:
+            raise HoldsportError(
+                f"join {activity_id}: API did not update attendance for user {user_id}, and could not verify "
+                "the authenticated user before falling back to the website form"
+            )
+        if auth_user_id != user_id:
+            raise HoldsportError(
+                f"join {activity_id}: API did not update attendance for user {user_id}; cannot fall back to the "
+                f"website form because it only updates the logged-in account (user_id={auth_user_id})"
+            )
 
         page = self._web_get(f"/activities/{activity_id}")
         action, token = _find_answer_form(page.text, activity_id)
@@ -305,7 +398,7 @@ class Holdsport:
         if not cleaned_reason:
             raise ValueError("Holdsport requires a reason to decline")
         page = self._web_get(f"/activities/{activity_id}")
-        token = _token(page.text, "authenticity_token") or _meta_token(page.text)
+        token = _find_unattend_token(page.text, activity_id)
         if not token:
             raise HoldsportError(f"decline {activity_id}: no CSRF token on activity page")
         web = self._login()
@@ -457,14 +550,22 @@ def normalize_text(value: str, *, loose: bool = False) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
-def _parse_int(value: int | str) -> int | None:
+def text_matches(query: str, text: str) -> bool:
+    """Return True if `query` matches within `text`, tolerating case and Danish æ/ø/å (both ae/oe/aa and a/o/a)."""
+    return normalize_text(query, loose=False) in normalize_text(text, loose=False) or normalize_text(
+        query, loose=True
+    ) in normalize_text(text, loose=True)
+
+
+def _parse_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
-    s = value.strip()
-    if s.isdigit():
-        return int(s)
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdigit():
+            return int(s)
     return None
 
 
@@ -601,9 +702,22 @@ def _find_answer_form(html: str, activity_id: int) -> tuple[str | None, str | No
         re.S,
     )
     if m:
-        token = _token(m.group(2), "authenticity_token")
+        token = _token(m.group(2), "authenticity_token") or _meta_token(html)
         return m.group(1), token
     return None, None
+
+
+def _find_unattend_token(html: str, activity_id: int) -> str | None:
+    m = re.search(
+        rf"""<form[^>]+action=["']/activities/{activity_id}/unattends["'](.*?)</form>""",
+        html,
+        re.S,
+    )
+    if m:
+        token = _token(m.group(1), "authenticity_token")
+        if token:
+            return token
+    return _meta_token(html)
 
 
 def _text(el: Any, cls: str) -> str:

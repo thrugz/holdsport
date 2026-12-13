@@ -50,3 +50,23 @@ def test_cli_commands_with_mock_client(monkeypatch: pytest.MonkeyPatch, capsys: 
 
     assert main(["chat", "--unread"]) == 0
     assert "U12 Forældre" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_flag"),
+    [
+        (["activities", "--limit", "0"], "--limit"),
+        (["activities", "--limit", "-1"], "--limit"),
+        (["activities", "--days", "0"], "--days"),
+        (["activities", "--days", "-3"], "--days"),
+        (["messages", "--limit", "0"], "--limit"),
+        (["messages", "--limit", "-2"], "--limit"),
+        (["chat", "--limit", "0"], "--limit"),
+        (["chat", "--limit", "-1"], "--limit"),
+    ],
+)
+def test_cli_rejects_non_positive_limit_and_days(
+    capsys: pytest.CaptureFixture[str], argv: list[str], expected_flag: str
+) -> None:
+    assert main(argv) == 1
+    assert expected_flag in capsys.readouterr().err

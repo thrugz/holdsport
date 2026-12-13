@@ -70,6 +70,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if getattr(args, "limit", None) is not None and args.limit < 1:
+            raise ValueError("--limit must be at least 1")
+        if getattr(args, "days", None) is not None and args.days < 1:
+            raise ValueError("--days must be at least 1")
         cfg = ServerConfig.from_env()
         configure_logging(debug=cfg.debug)
         if args.command == "mcp":

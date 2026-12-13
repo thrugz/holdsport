@@ -1,7 +1,7 @@
 # holdsport
 
 > [!NOTE]
-> **Looking for an all-in-one Danish MCP server?** This standalone repository is kept for reference and receives only occasional updates. Holdsport is also integrated into **[DK-MCP](https://dkmcp.dk)** ([`thrugz/dk-mcp`](https://github.com/thrugz/dk-mcp)) alongside 22 other Danish services (Aula, DBA, Nemlig, Bank, Elpriser, Boligsiden, CVR, DMI & more).
+> **Looking for an all-in-one Danish MCP server?** This standalone repository is kept for reference and receives only occasional updates. Holdsport is also integrated into **[DK-MCP](https://dkmcp.dk)** ([`thrugz/dk-mcp`](https://github.com/thrugz/dk-mcp)) alongside 33+ Danish services (Aula, DBA, Nemlig, Bank, Elpriser, Boligsiden, CVR, DMI & more).
 
 MCP server (stdio), CLI, and Python client for [Holdsport](https://www.holdsport.dk), the platform Danish sports clubs use for training, matches, RSVPs, messages, and team chat.
 

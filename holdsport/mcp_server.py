@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -21,7 +22,7 @@ from .client import (
     HoldsportError,
     HoldsportNotFoundError,
     member_name,
-    normalize_text,
+    text_matches,
 )
 from .formatting import (
     DEFAULT_TZ,
@@ -117,7 +118,12 @@ class ServerConfig:
         raw_timeout = os.environ.get("HOLDSPORT_TIMEOUT", "").strip()
         timeout = 20.0
         if raw_timeout:
-            timeout = float(raw_timeout)
+            try:
+                timeout = float(raw_timeout)
+            except ValueError as exc:
+                raise ValueError(f"HOLDSPORT_TIMEOUT must be a positive finite number, got {raw_timeout!r}") from exc
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError(f"HOLDSPORT_TIMEOUT must be a positive finite number, got {raw_timeout!r}")
 
         debug_raw = os.environ.get("HOLDSPORT_DEBUG", "").strip().casefold()
         debug = debug_raw in ("1", "true", "yes", "on")
@@ -522,11 +528,11 @@ def create_server(
                 tname = str(team_obj.get("name") or f"Team {tid}")
                 members = hs.members(tid)
             if query and query.strip():
-                q = normalize_text(query)
+                q = query.strip()
                 members = [
                     m
                     for m in members
-                    if q in normalize_text(f"{member_name(m)} {m.get('role') or ''} {m.get('email') or ''}")
+                    if text_matches(q, f"{member_name(m)} {m.get('role') or ''} {m.get('email') or ''}")
                 ]
             if format == "json":
                 payload = {
@@ -562,11 +568,11 @@ def create_server(
             if unread_only:
                 msgs = [m for m in msgs if m.get("unread")]
             if query and query.strip():
-                q = normalize_text(query)
+                q = query.strip()
                 msgs = [
                     m
                     for m in msgs
-                    if q in normalize_text(f"{m.get('sender', '')} {m.get('subject', '')} {m.get('text', '')}")
+                    if text_matches(q, f"{m.get('sender', '')} {m.get('subject', '')} {m.get('text', '')}")
                 ]
             if format == "json":
                 return json.dumps({"total": len(msgs), "messages": msgs[:limit]}, ensure_ascii=False, indent=2)
@@ -594,8 +600,8 @@ def create_server(
             if unread_only:
                 rooms = [r for r in rooms if r.get("unread")]
             if query and query.strip():
-                q = normalize_text(query)
-                rooms = [r for r in rooms if q in normalize_text(f"{r.get('name', '')} {r.get('last', '')}")]
+                q = query.strip()
+                rooms = [r for r in rooms if text_matches(q, f"{r.get('name', '')} {r.get('last', '')}")]
             if format == "json":
                 return json.dumps({"total": len(rooms), "chat_rooms": rooms[:limit]}, ensure_ascii=False, indent=2)
             return format_chat_rooms(rooms, limit=limit)
@@ -642,7 +648,12 @@ def create_server(
                         )
 
                     hs.join(activity_id, uid)
-                    verified = hs.status(tid, activity_id, uid) or "Tilmeldt"
+                    verified = hs.status(tid, activity_id, uid)
+                    if not verified or verified.strip().casefold() != "tilmeldt":
+                        raise ToolError(
+                            f"Sign-up for {uname} (id={uid}) on {act_name} [{activity_id}] could not be verified: "
+                            f"current status is {verified or 'Unanswered'}."
+                        )
                     return (
                         f"Signed up {uname} (id={uid}) for {act_name} [{activity_id}] on {when} ({tname}). "
                         f"Verified status: {verified}."
@@ -665,7 +676,7 @@ def create_server(
         ) -> str:
             """Decline ('Afmeld') an activity with a required reason (e.g. Syg, Skadet, Ferie, Skole, Arbejde, Sport, Andet, or free text).
 
-            Always acts as the logged-in Holdsport account via the website and verifies the declined state afterwards.
+            Always acts as the logged-in Holdsport account via the website, skips the write if already declined, and verifies the declined state afterwards.
             """
             cleaned = reason.strip()
             if not cleaned:
@@ -676,22 +687,75 @@ def create_server(
                     hs = holder.get()
                     act: dict[str, Any] | None = None
                     team_obj: dict[str, Any] | None = None
-                    try:
-                        act, team_obj = _find_activity_and_team(hs, activity_id, team)
-                    except HoldsportNotFoundError:
-                        # Still allow declining by explicit activity_id if it fell outside upcoming list.
-                        act, team_obj = None, None
+                    if (team or "").strip() or cfg.default_team:
+                        # Resolve the explicit (or configured default) team first so bad team names fail clearly.
+                        team_obj = _resolve_team(hs, team)
+                        try:
+                            act = hs.activity(int(team_obj["id"]), activity_id)
+                        except HoldsportNotFoundError:
+                            # Still allow declining by explicit activity_id if it fell outside upcoming list.
+                            act = None
+                    else:
+                        try:
+                            act, team_obj = _find_activity_and_team(hs, activity_id, None)
+                        except HoldsportNotFoundError:
+                            # Still allow declining by explicit activity_id if it fell outside upcoming list.
+                            act, team_obj = None, None
+
+                    tid = int(team_obj["id"]) if team_obj is not None else None
+                    auth_uid = hs._authenticated_user_id(team_id=tid)
+                    explicit_user = (user or "").strip() or None
+                    uname: str | None = None
+
+                    if explicit_user is not None:
+                        if tid is not None:
+                            member = hs.resolve_user(tid, explicit_user)
+                            target_uid = int(member["id"])
+                            uname = member_name(member)
+                            if auth_uid is None:
+                                raise ToolError(
+                                    f"Cannot verify whether {uname} (id={target_uid}) is the logged-in account; "
+                                    "Holdsport's decline endpoint only acts as the logged-in account."
+                                )
+                            if target_uid != auth_uid:
+                                raise ToolError(
+                                    f"Cannot decline for {uname} (id={target_uid}): Holdsport's decline endpoint "
+                                    f"only acts as the logged-in account (user_id={auth_uid})."
+                                )
+                        else:
+                            if auth_uid is None:
+                                raise ToolError(
+                                    "Cannot verify whether the requested `user` is the logged-in account; "
+                                    "Holdsport's decline endpoint only acts as the logged-in account."
+                                )
+                            if not hs._matches_authenticated_user(explicit_user, auth_uid):
+                                raise ToolError(
+                                    f"Cannot decline for {explicit_user!r}: Holdsport's decline endpoint "
+                                    f"only acts as the logged-in account (user_id={auth_uid})."
+                                )
+
+                    if act is not None and team_obj is not None and auth_uid is not None:
+                        current = user_answer_for_activity(act, auth_uid)
+                        if current and current.casefold() == "afmeldt":
+                            when = format_timespan(act.get("starttime"), act.get("endtime"), tz)
+                            act_name = act.get("name") or f"Activity {activity_id}"
+                            tname = str(team_obj.get("name") or f"Team {team_obj['id']}")
+                            who = uname or hs.username
+                            return (
+                                f"Already declined (no change sent): {who} is already Afmeldt for "
+                                f"{act_name} [{activity_id}] on {when} ({tname})."
+                            )
 
                     hs.decline(activity_id, cleaned)
 
                     verified_note = "Verified on website: not_attending."
-                    if team_obj is not None:
-                        tid = int(team_obj["id"])
-                        uid, _ = _try_resolve_user_id(hs, tid, user)
-                        if uid is not None:
-                            api_status = hs.status(tid, activity_id, uid)
+                    if tid is not None and auth_uid is not None:
+                        try:
+                            api_status = hs.status(tid, activity_id, auth_uid)
                             if api_status:
                                 verified_note = f"Verified status: {api_status}."
+                        except HoldsportNotFoundError:
+                            pass
 
                     if act is not None and team_obj is not None:
                         when = format_timespan(act.get("starttime"), act.get("endtime"), tz)
